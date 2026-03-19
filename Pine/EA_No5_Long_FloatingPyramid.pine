@@ -1,0 +1,262 @@
+//@version=6
+strategy("EA No.5 XAUUSD Long Floating Pyramid",
+     overlay = true,
+     initial_capital = 50000,
+     pyramiding = 3,                // 首仓 + 3 次加仓
+     calc_on_every_tick = true,
+     process_orders_on_close = true)
+
+// ─────────────────────────────────────────────────────────────
+// 1. 输入参数
+// ─────────────────────────────────────────────────────────────
+
+// 固定手数（1 手 = 100 盎司）
+lots      = input.float(0.10, "每次开仓手数 (Lot)", step = 0.01, minval = 0.01)
+contract  = 100.0 // 1 手 = 100 盎司
+
+// ATR 与间距参数（使用当前图表周期 M5）
+atrPeriod        = input.int(14, "M5 ATR 周期", minval = 1)
+atrMultipleAdd   = input.float(1.5, "加仓 ATR 倍数", step = 0.1)
+slMultipleATR    = input.float(2.5, "全局止损 ATR 倍数", step = 0.1)
+
+// 浮盈回撤止盈
+tpRetracePct     = input.float(30.0, "全局浮盈回撤止盈百分比", step = 1.0, minval = 1.0, maxval = 90.0)
+
+// 分层止盈倍数（相对首仓风险 R）
+tp1RR            = input.float(2.0, "第一层止盈倍数 (R)", step = 0.5)
+tp2RR            = input.float(3.0, "第二层止盈倍数 (R)", step = 0.5)
+
+// H4 结构与关键区间参数
+h4LenForKeyHigh  = input.int(20, "H4 关键前高回溯根数", minval = 5)
+pivotLeftRight   = input.int(2, "H4 Pivot 左右宽度", minval = 1, maxval = 10)
+hhStepUsd        = input.float(5.0, "HH/HL 抬高最小差值 (USD)", step = 0.5)
+
+// ─────────────────────────────────────────────────────────────
+// 2. 多周期数据：H4 趋势与关键区间
+// ─────────────────────────────────────────────────────────────
+
+// 从 H4 拉取价格与 EMA20
+h4Close = request.security(syminfo.tickerid, "240", close, lookahead = barmerge.lookahead_off)
+h4High  = request.security(syminfo.tickerid, "240", high,  lookahead = barmerge.lookahead_off)
+h4Low   = request.security(syminfo.tickerid, "240", low,   lookahead = barmerge.lookahead_off)
+h4Ema20 = request.security(syminfo.tickerid, "240", ta.ema(close, 20), lookahead = barmerge.lookahead_off)
+
+// H4 Pivot 高低点
+h4PivotHigh = request.security(syminfo.tickerid, "240", ta.pivothigh(high, pivotLeftRight, pivotLeftRight), lookahead = barmerge.lookahead_off)
+h4PivotLow  = request.security(syminfo.tickerid, "240", ta.pivotlow(low, pivotLeftRight, pivotLeftRight),   lookahead = barmerge.lookahead_off)
+
+// 记录最近两个 H4 pivot 高点与低点，用于 HH/HL 判断
+var float lastPh1 = na
+var float lastPh2 = na
+var float lastPl1 = na
+var float lastPl2 = na
+
+if not na(h4PivotHigh)
+    lastPh2 := lastPh1
+    lastPh1 := h4PivotHigh
+
+if not na(h4PivotLow)
+    lastPl2 := lastPl1
+    lastPl1 := h4PivotLow
+
+// 多头趋势条件：HH + HL 结构 + EMA20 上行且价格在 EMA20 上方
+hhCond = not na(lastPh1) and not na(lastPh2) and (lastPh1 - lastPh2 >= hhStepUsd)
+hlCond = not na(lastPl1) and not na(lastPl2) and (lastPl1 - lastPl2 >= hhStepUsd)
+emaUp  = h4Ema20 > h4Ema20[5]
+priceAboveEma = h4Close > h4Ema20
+
+trendLong = hhCond and hlCond and emaUp and priceAboveEma
+
+// 关键前高：过去 N 根 H4 的最高价
+prevHigh = request.security(syminfo.tickerid, "240", ta.highest(high, h4LenForKeyHigh), lookahead = barmerge.lookahead_off)
+
+// 突破确认：H4 收盘价高于 prevHigh + 2 USD
+breakoutCond = h4Close >= prevHigh + 2.0
+
+// ─────────────────────────────────────────────────────────────
+// 3. M5 ATR 与回踩 / 加仓间距
+// ─────────────────────────────────────────────────────────────
+
+atrM5 = ta.atr(atrPeriod)
+
+// ─────────────────────────────────────────────────────────────
+// 4. 交易状态管理变量
+// ─────────────────────────────────────────────────────────────
+
+// 本轮交易的关键状态
+var bool  hasBreakout       = false   // 是否已完成一次有效 H4 突破
+var bool  waitingPullback   = false   // 是否处于等待 M5 回踩首仓的阶段
+var float entry0Price       = na      // 首仓入场价
+var float globalSL          = na      // 全局止损价 Global_SL
+var float atrAtEntry        = na      // 首仓入场时 M5 ATR
+var float Rvalue            = na      // 首仓风险金额 R
+var float addStep           = na      // 加仓间距 (USD)
+var int   addCount          = 0       // 已加仓次数（不含首仓）
+
+// 加仓触发价
+var float addPrice1         = na
+var float addPrice2         = na
+var float addPrice3         = na
+
+// 分层止盈与回撤止盈状态
+var bool  tp1Done           = false
+var bool  tp2Done           = false
+var float maxOpenProfit     = 0.0
+
+// 每次开仓的数量（单位：盎司）
+baseQty = lots * contract
+
+// ─────────────────────────────────────────────────────────────
+// 5. 趋势与突破阶段状态转移（H4 级别）
+// ─────────────────────────────────────────────────────────────
+
+// 若趋势不再多头，或没有突破，重置等待状态（但不强制平仓，由止损/止盈负责）
+if not trendLong
+    hasBreakout     := false
+    waitingPullback := false
+
+// 在多头趋势成立时，检测是否出现新的突破
+if trendLong and breakoutCond
+    hasBreakout     := true
+    waitingPullback := true      // 突破确认后，开始等待 M5 回踩首仓
+
+// ─────────────────────────────────────────────────────────────
+// 6. M5 首次回踩入场条件（首仓）
+// ─────────────────────────────────────────────────────────────
+
+// 回踩区域：靠近 prevHigh（关键前高），使用 ±3 USD 区间
+inPullbackZone = hasBreakout and waitingPullback and (close >= prevHigh - 3.0) and (close <= prevHigh + 3.0)
+
+// M5 回踩信号：长下影或小区间横盘
+body    = math.abs(close - open)
+lowerW  = (open <= close ? open - low : close - low)
+wickBull = (lowerW >= body * 1.5)
+
+rangeM5 = high - low
+sideways = rangeM5 < 3.0
+
+atrFilterOK = atrM5 >= 1.5
+
+entrySignal = inPullbackZone and atrFilterOK and (wickBull or sideways)
+
+// ─────────────────────────────────────────────────────────────
+// 7. 首仓入场：只做多
+// ─────────────────────────────────────────────────────────────
+
+noPos = strategy.position_size <= 0
+
+if noPos and entrySignal
+    // 首仓入场
+    entry0Price  := close
+    atrAtEntry   := atrM5
+
+    // HL_Ref 使用最近一个 H4 pivot low（lastPl1）
+    float hlRef = na(lastPl1) ? h4Low : lastPl1
+    globalSL    := hlRef - slMultipleATR * atrAtEntry
+
+    // 首仓风险金额 R： (Entry0 - Global_SL) * lots * 100
+    Rvalue      := (entry0Price - globalSL) * lots * contract
+
+    // 加仓间距与触发价
+    addStep     := atrMultipleAdd * atrAtEntry
+    addPrice1   := entry0Price + addStep
+    addPrice2   := entry0Price + 2.0 * addStep
+    addPrice3   := entry0Price + 3.0 * addStep
+    addCount    := 0
+
+    // 分层止盈与回撤状态重置
+    tp1Done       := false
+    tp2Done       := false
+    maxOpenProfit := 0.0
+
+    // 不再等待回踩
+    waitingPullback := false
+
+    // 开多首仓
+    strategy.entry("Long", strategy.long, qty = baseQty, comment = "Entry0")
+
+// ─────────────────────────────────────────────────────────────
+// 8. 全局止损：通过 strategy.exit 绑定到 "Long"
+// ─────────────────────────────────────────────────────────────
+
+if not na(globalSL) and strategy.position_size > 0
+    strategy.exit("Long_SL", from_entry = "Long", stop = globalSL)
+
+// ─────────────────────────────────────────────────────────────
+// 9. 浮盈加仓逻辑（等量加仓，最多 3 次）
+// ─────────────────────────────────────────────────────────────
+
+inLong = strategy.position_size > 0
+
+// 计算当前总浮盈
+currentOpenProfit = strategy.openprofit
+
+// 浮盈覆盖新增风险的检查（写成单行三元表达式，避免换行语法错误）
+canAddAtPrice(addTriggerPrice) =>
+    addTriggerPrice > nz(globalSL, addTriggerPrice - 0.01) and baseQty > 0 ? (addTriggerPrice - globalSL) * baseQty : na
+
+// 确保趋势仍为多头且有首仓信息
+canPyramid = inLong and trendLong and not na(entry0Price) and not na(globalSL)
+
+if canPyramid
+    // 第一次加仓
+    if addCount == 0 and not na(addPrice1) and close >= addPrice1
+        newRisk = canAddAtPrice(addPrice1)
+        if not na(newRisk) and currentOpenProfit >= newRisk
+            strategy.entry("Long", strategy.long, qty = baseQty, comment = "Add1")
+            addCount += 1
+
+    // 第二次加仓
+    if addCount == 1 and not na(addPrice2) and close >= addPrice2
+        newRisk = canAddAtPrice(addPrice2)
+        if not na(newRisk) and currentOpenProfit >= newRisk
+            strategy.entry("Long", strategy.long, qty = baseQty, comment = "Add2")
+            addCount += 1
+
+    // 第三次加仓
+    if addCount == 2 and not na(addPrice3) and close >= addPrice3
+        newRisk = canAddAtPrice(addPrice3)
+        if not na(newRisk) and currentOpenProfit >= newRisk
+            strategy.entry("Long", strategy.long, qty = baseQty, comment = "Add3")
+            addCount += 1
+
+// ─────────────────────────────────────────────────────────────
+// 10. 分层止盈 + 全局浮盈回撤止盈
+// ─────────────────────────────────────────────────────────────
+
+if inLong and not na(Rvalue) and Rvalue > 0
+    // 更新最大浮盈
+    if currentOpenProfit > maxOpenProfit
+        maxOpenProfit := currentOpenProfit
+
+    // 第一层止盈：总浮盈 ≥ tp1RR * R
+    if not tp1Done and currentOpenProfit >= tp1RR * Rvalue
+        strategy.close("Long", qty_percent = 33.33)
+        tp1Done := true
+
+    // 第二层止盈：总浮盈 ≥ tp2RR * R
+    if tp1Done and not tp2Done and currentOpenProfit >= tp2RR * Rvalue
+        strategy.close("Long", qty_percent = 33.33)
+        tp2Done := true
+
+    // 全局浮盈回撤止盈：当 maxOpenProfit > 0 且当前浮盈回撤超过设定百分比
+    retraceOK = maxOpenProfit > 0 and currentOpenProfit <= maxOpenProfit * (1.0 - tpRetracePct / 100.0)
+    if retraceOK
+        strategy.close("Long")
+
+// 若仓位已全部离场，重置部分状态（保留趋势判定与关键区间逻辑）
+if not inLong and not noPos
+    // 理论上不会走到此分支（noPos 与 inLong 的组合），保留以防万一
+    entry0Price   := na
+    globalSL      := na
+    atrAtEntry    := na
+    Rvalue        := na
+    addStep       := na
+    addPrice1     := na
+    addPrice2     := na
+    addPrice3     := na
+    addCount      := 0
+    tp1Done       := false
+    tp2Done       := false
+    maxOpenProfit := 0.0
+

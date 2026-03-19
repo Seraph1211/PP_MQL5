@@ -1,0 +1,60 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "MT5: 编译当前 MQ5",
+      "type": "shell",
+      "command": "/bin/zsh",
+      "args": [
+        "-lc",
+        "export WINEPREFIX=\"/Users/seraph/Library/Application Support/net.metaquotes.wine.metatrader5\"; export PATH=\"/Applications/MetaTrader 5.app/Contents/SharedSupport/wine/bin:$PATH\"; wine64 \"/Users/seraph/Library/Application Support/net.metaquotes.wine.metatrader5/drive_c/Program Files/MetaTrader 5/metaeditor64.exe\" /compile:\"C:/Program Files/MetaTrader 5/MQL5/${relativeFile}\""
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "MT5: 保存自动编译(启动监听)",
+      "type": "shell",
+      "command": "/usr/bin/python3",
+      "args": [
+        "${workspaceFolder}/Tools/mt5_autobuild.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": [
+        {
+          "owner": "mt5-autobuild",
+          "pattern": [
+            {
+              "regexp": "^(.*)$",
+              "message": 1
+            }
+          ],
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": "^MT5 AutoBuild: started$",
+            "endsPattern": "^MT5 AutoBuild: watching$"
+          }
+        }
+      ]
+    }
+  ]
+}
